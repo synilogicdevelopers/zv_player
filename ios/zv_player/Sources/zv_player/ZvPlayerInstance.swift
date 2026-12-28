@@ -167,11 +167,22 @@ class ZvPlayerInstance: NSObject, FlutterStreamHandler, AVPictureInPictureContro
         case "enterPictureInPicture":
             result(enterPictureInPicture())
 
+        case "setAutoPictureInPicture":
+            // Leaving the app with a playing video starts PiP by itself.
+            let enabled = (args["enabled"] as? Bool) ?? false
+            if #available(iOS 14.2, *) {
+                pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
+            }
+            result(nil)
+
         case "setVideoFit":
-            // resizeAspectFill crops the overflow; resizeAspect letterboxes.
-            // `resize` (stretch) is deliberately never used.
-            let fill = (args["fit"] as? String) == "fill"
-            videoGravity = fill ? .resizeAspectFill : .resizeAspect
+            // resizeAspectFill crops the overflow; resizeAspect letterboxes;
+            // resize stretches, only when the viewer picks "Stretch".
+            switch args["fit"] as? String {
+            case "fill": videoGravity = .resizeAspectFill
+            case "stretch": videoGravity = .resize
+            default: videoGravity = .resizeAspect
+            }
             attachedView?.playerLayer.videoGravity = videoGravity
             result(nil)
 

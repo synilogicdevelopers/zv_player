@@ -149,6 +149,8 @@ class ZvNativeController extends ValueNotifier<ZvPlayerState>
       },
     );
 
+    if (_autoPip) unawaited(_platform.setAutoPictureInPicture(id, true));
+
     if (secureSurface) {
       // Best effort: Android applies FLAG_SECURE, iOS has no equivalent.
       unawaited(_platform.setSecureSurface(id, true).catchError((_) {}));
@@ -229,6 +231,7 @@ class ZvNativeController extends ValueNotifier<ZvPlayerState>
       position: start,
       duration: source.duration ?? Duration.zero,
       bufferedPosition: Duration.zero,
+      cueText: '',
       tracks: _tracksForSource(resolved),
       isLive: source.isLive,
       hasNextEpisode: upNext != null,
@@ -300,6 +303,9 @@ class ZvNativeController extends ValueNotifier<ZvPlayerState>
         final bool inPip = event['isInPip'] == true;
         value = value.copyWith(isPip: inPip);
         _track(PlayerEventName.pip, <String, Object?>{'active': inPip});
+        break;
+      case 'cues':
+        value = value.copyWith(cueText: '${event['text'] ?? ''}');
         break;
       case 'isLive':
         value = value.copyWith(isLive: event['isLive'] == true);
@@ -703,6 +709,18 @@ class ZvNativeController extends ValueNotifier<ZvPlayerState>
   void setMiniPlayer(bool mini) {
     if (value.isMiniPlayer == mini) return;
     value = value.copyWith(isMiniPlayer: mini);
+  }
+
+  bool _autoPip = false;
+
+  /// Whether leaving the app slides this player into PiP while it plays.
+  /// Remembered, so it holds for a player that is still being created.
+  Future<void> setAutoPictureInPicture(bool enabled) async {
+    _autoPip = enabled;
+    final int? id = _playerId;
+    if (id == null || _disposed) return;
+    if (_capabilities.probed && !_capabilities.supportsPip) return;
+    await _platform.setAutoPictureInPicture(id, enabled);
   }
 
   /// Asks the platform for PiP. Returns false when it is unavailable, so the

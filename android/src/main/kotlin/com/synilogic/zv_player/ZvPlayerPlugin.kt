@@ -129,7 +129,20 @@ class ZvPlayerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHan
         mainHandler.post(pipWatch)
     }
 
+    /** Leaving the app with a playing player slides it into PiP (pre-Android 12). */
+    private val userLeaveHint = io.flutter.plugin.common.PluginRegistry.UserLeaveHintListener {
+        players.values.firstOrNull { it.wantsAutoPictureInPicture() }?.onUserLeaveHint()
+    }
+    private var leaveHintBinding: ActivityPluginBinding? = null
+
+    private fun watchUserLeave(binding: ActivityPluginBinding?) {
+        leaveHintBinding?.removeOnUserLeaveHintListener(userLeaveHint)
+        leaveHintBinding = binding
+        binding?.addOnUserLeaveHintListener(userLeaveHint)
+    }
+
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        watchUserLeave(binding)
         activity = binding.activity
         players.values.forEach { it.attachActivity(binding.activity) }
         if (!callbacksRegistered) {
@@ -141,17 +154,20 @@ class ZvPlayerPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHan
 
     override fun onDetachedFromActivityForConfigChanges() {
         // Keep playing across rotation; only the Activity reference is refreshed.
+        watchUserLeave(null)
         activity = null
         players.values.forEach { it.attachActivity(null) }
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+        watchUserLeave(binding)
         activity = binding.activity
         players.values.forEach { it.attachActivity(binding.activity) }
         syncPictureInPictureMode()
     }
 
     override fun onDetachedFromActivity() {
+        watchUserLeave(null)
         mainHandler.removeCallbacks(pipWatch)
         if (callbacksRegistered) {
             applicationContext.unregisterComponentCallbacks(configCallbacks)

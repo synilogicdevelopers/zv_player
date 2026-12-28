@@ -43,6 +43,8 @@ class ZvSettingsSheet extends StatefulWidget {
     this.initialPanel,
     this.onSetVideoFit,
     this.onClose,
+    this.cinemaMode = false,
+    this.onSetCinemaMode,
   });
 
   final PlayerCommandSink sink;
@@ -63,6 +65,11 @@ class ZvSettingsSheet extends StatefulWidget {
   /// Supplied only when the engine can crop to fill without distorting.
   final ValueChanged<VideoFitMode>? onSetVideoFit;
 
+  /// Cinema mode: ambient light from the current scene around the picture.
+  /// The row appears only when [onSetCinemaMode] is supplied.
+  final bool cinemaMode;
+  final ValueChanged<bool>? onSetCinemaMode;
+
   static Future<void> show(
     BuildContext context,
     PlayerCommandSink sink,
@@ -72,6 +79,8 @@ class ZvSettingsSheet extends StatefulWidget {
     double? brightness,
     SettingsPanel? initialPanel,
     ValueChanged<VideoFitMode>? onSetVideoFit,
+    bool cinemaMode = false,
+    ValueChanged<bool>? onSetCinemaMode,
   }) {
     final ZvPlayerTheme theme = ZvPlayerTheme.of(context);
     return showDialog<void>(
@@ -93,6 +102,8 @@ class ZvSettingsSheet extends StatefulWidget {
                 brightness: brightness,
                 initialPanel: initialPanel,
                 onSetVideoFit: onSetVideoFit,
+                cinemaMode: cinemaMode,
+                onSetCinemaMode: onSetCinemaMode,
               )),
         ),
       ),
@@ -113,6 +124,7 @@ class _ZvSettingsSheetState extends State<ZvSettingsSheet> {
   late bool _muted = widget.state.isMuted;
   late double _speed = widget.state.speed;
   late VideoFitMode _fit = widget.state.videoFit;
+  late bool _cinema = widget.cinemaMode;
   late double? _brightness = widget.brightness;
   late VideoQualityTrack? _quality = widget.state.tracks.selectedVideo;
   late AudioTrackOption? _audio = widget.state.tracks.selectedAudio;
@@ -143,13 +155,15 @@ class _ZvSettingsSheetState extends State<ZvSettingsSheet> {
 
   bool get _showVideoFit => widget.onSetVideoFit != null;
 
+  bool get _showCinema => widget.onSetCinemaMode != null;
+
   /// Brightness is available only after the platform reports support.
   bool get _showDisplay => _showBrightness;
 
   bool get _hasPlayback =>
       _showQuality || _showSpeed || _showSubtitles || _showAudioTracks;
 
-  bool get _hasVideo => _showVideoFit || _showDisplay;
+  bool get _hasVideo => _showVideoFit || _showCinema || _showDisplay;
 
   bool get _hasAudio => _showVolume || _showMute;
 
@@ -272,6 +286,17 @@ class _ZvSettingsSheetState extends State<ZvSettingsSheet> {
               title: 'Fit',
               value: _fitLabel(_fit),
               onTap: () => _open(SettingsPanel.fit),
+            ),
+          if (_showCinema)
+            _ToggleRow(
+              theme: theme,
+              icon: Icons.theaters_rounded,
+              title: 'Cinema mode',
+              value: _cinema,
+              onChanged: (bool on) {
+                setState(() => _cinema = on);
+                widget.onSetCinemaMode!(on);
+              },
             ),
           if (_showDisplay)
             _SettingRow(
@@ -435,7 +460,9 @@ class _ZvSettingsSheetState extends State<ZvSettingsSheet> {
       case SettingsPanel.fit:
         return _panelBody(
           key: 'panel-fit',
-          caption: 'Fill crops the edges; it never stretches the picture',
+          caption: 'Original shows the whole picture. Zoom fills the screen by '
+              'cropping the edges. Stretch fills it without cropping. '
+              'Pinch the video to switch quickly.',
           children: VideoFitMode.values
               .map(
                 (VideoFitMode fit) => _OptionTile(
@@ -507,8 +534,19 @@ class _ZvSettingsSheetState extends State<ZvSettingsSheet> {
   static String _speedLabel(double speed) =>
       (speed - 1.0).abs() < 0.01 ? 'Normal' : '${_trim(speed)}x';
 
-  static String _fitLabel(VideoFitMode fit) =>
-      fit == VideoFitMode.fit ? 'Fit' : 'Fill';
+  static String _fitLabel(VideoFitMode fit) => fitLabel(fit);
+
+  /// The viewer-facing name of each fit, shared with the on-screen toast.
+  static String fitLabel(VideoFitMode fit) {
+    switch (fit) {
+      case VideoFitMode.fit:
+        return 'Original';
+      case VideoFitMode.fill:
+        return 'Zoom to fill';
+      case VideoFitMode.stretch:
+        return 'Stretch';
+    }
+  }
 
   static String _trim(double value) {
     final String text = value.toString();

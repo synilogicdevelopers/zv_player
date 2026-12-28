@@ -9,6 +9,8 @@ import '../capabilities/engine_capabilities.dart';
 import '../platform/player_brightness.dart';
 import 'zv_player_theme.dart';
 import 'fullscreen_presenter.dart';
+import 'zv_cinema.dart';
+import '../widgets/zv_caption_overlay.dart';
 import '../widgets/zv_error_view.dart';
 import '../widgets/zv_player_controls.dart';
 import '../widgets/zv_player_gestures.dart';
@@ -24,6 +26,7 @@ class ZvPlayer extends StatefulWidget {
     required this.controller,
     this.title = '',
     this.subtitleText = '',
+    this.overlay,
     this.onBack,
     this.onCast,
     this.onWatchNext,
@@ -37,11 +40,24 @@ class ZvPlayer extends StatefulWidget {
     this.baseOrientations = const <DeviceOrientation>[
       DeviceOrientation.portraitUp,
     ],
+    this.onFullscreenPressed,
+    this.cinemaMode = false,
+    this.onCinemaModeChanged,
   });
+
+  /// Whether cinema mode starts on: while fullscreen and showing the whole
+  /// picture, the scene's own colours glow softly in the bars around it. The
+  /// viewer can switch it from settings; [onCinemaModeChanged] hears about it.
+  final bool cinemaMode;
+  final ValueChanged<bool>? onCinemaModeChanged;
 
   final ZvPlayerController controller;
   final String title;
   final String subtitleText;
+
+  /// Host content drawn over the picture and controls (e.g. a pause ad).
+  /// It manages its own visibility; hidden in PiP and while locked.
+  final Widget? overlay;
   final VoidCallback? onBack;
 
   /// Supplied by the host only when casting is genuinely available for the
@@ -105,6 +121,13 @@ class ZvPlayer extends StatefulWidget {
   /// rotatable everywhere after a video has been watched.
   final List<DeviceOrientation> baseOrientations;
 
+  /// For hosts that own orientation and presentation themselves (for example
+  /// a player kept alive above the navigator): the fullscreen button calls
+  /// this instead of the built-in presenter. The icon still follows
+  /// `controller.value.isFullscreen`, which the host keeps in step with
+  /// [ZvPlayerController.setFullscreen]. Null keeps the built-in behaviour.
+  final VoidCallback? onFullscreenPressed;
+
   @override
   State<ZvPlayer> createState() => _ZvPlayerState();
 }
@@ -123,6 +146,13 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
   final PlayerBrightness _brightness = PlayerBrightness();
 
   bool _autoEntered = false;
+
+  late bool _cinema = widget.cinemaMode;
+
+  /// The short label shown after the fit changes ("Zoomed to fill"), so the
+  /// viewer always knows which of the three they are looking at.
+  String? _fitToast;
+  Timer? _fitToastTimer;
 
   /// True while the settings sheet is up. Auto-hide pauses, so the controls
   /// are still there when the sheet is dismissed.
@@ -223,6 +253,7 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
   @override
   void dispose() {
     _hideTimer?.cancel();
+    _fitToastTimer?.cancel();
     _detachRoute();
     widget.controller.removeListener(_onPlaybackChanged);
     WidgetsBinding.instance.removeObserver(this);
@@ -312,6 +343,85 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
     }
   }
 
+  /// Every fit change - settings or pinch - goes through here, and says what
+  /// it did.
+  Future<void> _setFit(VideoFitMode fit) async {
+    await widget.controller.setVideoFit(fit);
+    if (!mounted) return;
+    _fitToastTimer?.cancel();
+    setState(() => _fitToast = _fitToastLabel(fit));
+    _fitToastTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _fitToast = null);
+    });
+  }
+
+  static String _fitToastLabel(VideoFitMode fit) {
+    switch (fit) {
+      case VideoFitMode.fit:
+        return 'Original';
+      case VideoFitMode.fill:
+        return 'Zoomed to fill';
+      case VideoFitMode.stretch:
+        return 'Stretched';
+    }
+  }
+
+  /// Spreading fingers zooms to fill; closing them goes back to the whole
+  /// picture. Stretch is only ever a deliberate settings choice.
+  void _onPinch(bool spread) {
+    final VideoFitMode current = widget.controller.value.videoFit;
+    if (spread && current == VideoFitMode.fit) {
+      unawaited(_setFit(VideoFitMode.fill));
+    } else if (!spread && current != VideoFitMode.fit) {
+      unawaited(_setFit(VideoFitMode.fit));
+    }
+  }
+
+  void _setCinema(bool on) {
+    setState(() => _cinema = on);
+    widget.onCinemaModeChanged?.call(on);
+  }
+
+  Widget _fitToastView() => IgnorePointer(
+        child: AnimatedOpacity(
+          opacity: _fitToast == null ? 0 : 1,
+          duration: const Duration(milliseconds: 180),
+          child: Center(
+            child: Container(
+              key: const ValueKey<String>('zv-fit-toast'),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xB3000000),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(_fitToast ?? '',
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600)),
+            ),
+          ),
+        ),
+      );
+
+  /// The switch is offered only where it can do something: a native picture
+  /// with a storyboard to take the light from.
+  bool _cinemaAvailable(ZvPlayerState state) =>
+      widget.controller.capabilities.canChangeVideoFit &&
+      state.source?.hasStoryboard == true;
+
+  /// Lit only while it adds something: fullscreen, showing the whole picture,
+  /// with real bars around it. Zoom and Stretch leave no bars to light.
+  bool _cinemaActive(ZvPlayerState state, Size box) =>
+      _cinema &&
+      state.isFullscreen &&
+      !state.isPip &&
+      state.videoFit == VideoFitMode.fit &&
+      (state.videoWidth ?? 0) > 0 &&
+      (state.videoHeight ?? 0) > 0 &&
+      _cinemaAvailable(state) &&
+      ZvCinemaFrame.hasLetterbox(box, state.aspectRatio);
+
   /// Leaves fullscreen and restores the app's orientation baseline.
   Future<void> exitFullscreen() async {
     final bool exited = await _fullscreen.exit();
@@ -353,13 +463,19 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
         onLock: () => _setLocked(true),
         onSetBrightness: _brightnessValue == null ? null : _setBrightness,
         brightness: _brightnessValue,
-        onSetVideoFit: capabilities.canChangeVideoFit
-            ? widget.controller.setVideoFit
-            : null,
+        onSetVideoFit: capabilities.canChangeVideoFit ? _setFit : null,
+        cinemaMode: _cinema,
+        onSetCinemaMode: _cinemaAvailable(state) ? _setCinema : null,
         onSettingsSession: _withSettingsOpen,
         onCast: widget.onCast,
-        onToggleFullscreen:
-            capabilities.supportsFullscreen ? _toggleFullscreen : null,
+        onToggleFullscreen: widget.onFullscreenPressed != null
+            ? () {
+                widget.onFullscreenPressed!();
+                _showControls();
+              }
+            : capabilities.supportsFullscreen
+                ? _toggleFullscreen
+                : null,
         onEnterPip: capabilities.supportsPictureInPicture
             ? () => widget.controller.enterPictureInPicture()
             : null,
@@ -416,12 +532,27 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
               color: widget.theme.background,
               child: DefaultTextStyle.merge(
                 style: ZvPlayerTheme.textStyle,
-                child: Builder(builder: (context) {
+                child: LayoutBuilder(builder: (context, constraints) {
+                  final bool cinema = _cinemaActive(state, constraints.biggest);
                   return Stack(fit: StackFit.expand, children: [
-                    surface,
+                    // Always present, so the surface below keeps its place in
+                    // the tree whether cinema mode is on or not.
+                    ZvAmbientGlow(
+                      enabled: cinema,
+                      storyboard: state.source?.storyboard,
+                      position: state.position,
+                    ),
+                    ZvCinemaFrame(
+                      enabled: cinema,
+                      aspectRatio: state.aspectRatio,
+                      child: surface,
+                    ),
                     if (widget.showControls && !state.isPip && !_locked) ...[
                       ZvPlayerGestureLayer(
                         onTap: _toggleControls,
+                        onPinch: capabilities.canChangeVideoFit && !state.isPip
+                            ? _onPinch
+                            : null,
                         seekStep: widget.theme.seekStep,
                         enabled: capabilities.canSeek && state.canSeek,
                         onSeek: (side) {
@@ -433,6 +564,20 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
                       ),
                       _controls(state, capabilities),
                     ],
+                    if (!state.isPip)
+                      Positioned.fill(
+                        child: ZvCaptionOverlay(
+                          text: state.cueText,
+                          controlsVisible: widget.showControls &&
+                              _controlsVisible &&
+                              !_locked &&
+                              !state.hasError,
+                          compact: !state.isFullscreen &&
+                              constraints.maxHeight < 320,
+                        ),
+                      ),
+                    if (widget.overlay != null && !state.isPip && !_locked)
+                      Positioned.fill(child: widget.overlay!),
                     if (_locked) ...[
                       const Positioned.fill(
                           child: AbsorbPointer(
@@ -451,6 +596,7 @@ class _ZvPlayerState extends State<ZvPlayer> with WidgetsBindingObserver {
                     Align(
                         alignment: Alignment.topCenter,
                         child: SafeArea(child: _connectionStatus())),
+                    _fitToastView(),
                   ]);
                 }),
               ),

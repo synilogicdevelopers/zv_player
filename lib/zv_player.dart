@@ -41,4 +41,5 @@ export 'src/ui/fullscreen_presenter.dart'
 export 'src/ui/zv_player_theme.dart'
     show ZvPlayerTheme, ZvPlayerThemeScope, formatPlayerDuration;
 export 'src/ui/zv_player_view.dart' show ZvPlayer;
+export 'src/ui/zv_cinema.dart' show ZvAmbientGlow, ZvCinemaFrame;
 export 'src/widgets/zv_settings_sheet.dart' show ZvSettingsSheet, SettingsPanel;

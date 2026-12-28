@@ -46,6 +46,10 @@ abstract class ZvPlatform {
   /// device or OS refuses, which the UI reports rather than faking an overlay.
   Future<bool> enterPictureInPicture(int playerId);
 
+  /// Lets leaving the app (Home, gestures, app switch) slide a playing video
+  /// into PiP on its own, as YouTube does. Android only; a no-op elsewhere.
+  Future<void> setAutoPictureInPicture(int playerId, bool enabled);
+
   /// Crop-to-fill or show the whole frame. Implemented by the platform's own
   /// scaler, so the picture is never stretched.
   Future<void> setVideoFit(int playerId, VideoFitMode fit);
@@ -183,6 +187,20 @@ class MethodChannelZvPlatform implements ZvPlatform {
     final bool? entered =
         await _channelFor(playerId).invokeMethod<bool>('enterPictureInPicture');
     return entered ?? false;
+  }
+
+  @override
+  Future<void> setAutoPictureInPicture(int playerId, bool enabled) async {
+    try {
+      await _channelFor(playerId).invokeMethod<void>(
+        'setAutoPictureInPicture',
+        <String, dynamic>{'enabled': enabled},
+      );
+    } on MissingPluginException {
+      // A platform without automatic PiP (iOS starts it from the layer).
+    } on PlatformException {
+      // Best effort: the button still works.
+    }
   }
 
   @override

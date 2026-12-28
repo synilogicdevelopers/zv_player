@@ -8,6 +8,7 @@ import '../models/player_tracks.dart';
 import '../state/zv_player_state.dart';
 import '../capabilities/engine_capabilities.dart';
 import '../engine/playback_engine.dart';
+import '../engine/native_media_engine.dart';
 import '../source/source_router.dart';
 
 /// Log tags emitted on the way through the player, for device verification.
@@ -276,6 +277,9 @@ class ZvPlayerController extends ValueNotifier<ZvPlayerState>
   }
 
   void _attachEngine(PlaybackEngine engine) {
+    if (_autoPip && engine is NativeMediaEngine) {
+      unawaited(engine.setAutoPictureInPicture(true));
+    }
     void listener() {
       // A replaced engine can still emit while it winds down; only the
       // current one may write state.
@@ -449,6 +453,21 @@ class ZvPlayerController extends ValueNotifier<ZvPlayerState>
     _checkpoint ??= value.position;
     _recoveryAttempt = 0;
     await _recover();
+  }
+
+  bool _autoPip = false;
+
+  /// Whether leaving the app (Home, gesture, app switch) should slide the
+  /// playing video into Picture-in-Picture by itself, as YouTube does.
+  /// Remembered across titles: a new engine is told as soon as it attaches.
+  bool get autoPictureInPicture => _autoPip;
+
+  Future<void> setAutoPictureInPicture(bool enabled) async {
+    _autoPip = enabled;
+    final PlaybackEngine? engine = _engine;
+    if (engine is NativeMediaEngine) {
+      await engine.setAutoPictureInPicture(enabled);
+    }
   }
 
   Future<bool> enterPictureInPicture() async {

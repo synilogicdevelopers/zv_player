@@ -45,6 +45,8 @@ class ZvPlayerControls extends StatelessWidget {
     this.onNext,
     this.onSettingsSession,
     this.onSetVideoFit,
+    this.cinemaMode = false,
+    this.onSetCinemaMode,
   });
 
   /// Receives commands. Either controller satisfies this.
@@ -94,6 +96,10 @@ class ZvPlayerControls extends StatelessWidget {
   /// Supplied only when the engine can crop without distorting.
   final ValueChanged<VideoFitMode>? onSetVideoFit;
 
+  /// Cinema mode's current value and its switch; no row without the latter.
+  final bool cinemaMode;
+  final ValueChanged<bool>? onSetCinemaMode;
+
   bool get _hasSubtitles =>
       capabilities.canSelectSubtitle && state.tracks.hasSubtitles;
 
@@ -114,6 +120,8 @@ class ZvPlayerControls extends StatelessWidget {
           onSetBrightness: onSetBrightness,
           brightness: brightness,
           onSetVideoFit: panel == null ? onSetVideoFit : null,
+          cinemaMode: cinemaMode,
+          onSetCinemaMode: panel == null ? onSetCinemaMode : null,
         );
     if (onSettingsSession != null) {
       onSettingsSession!(open);
@@ -736,6 +744,7 @@ class _BottomBar extends StatelessWidget {
                 buffered: state.bufferedPosition,
                 enabled: state.canSeek && capabilities.canSeek,
                 showBuffered: capabilities.reportsBufferedPosition,
+                storyboard: state.source?.storyboard,
                 onSeekPreview: (Duration position) {
                   onInteraction();
                   sink.previewSeek(position);

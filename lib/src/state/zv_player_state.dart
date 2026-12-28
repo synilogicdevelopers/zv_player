@@ -75,15 +75,20 @@ enum PlaybackRoute { local, cast }
 
 /// How the video is scaled inside the player area.
 ///
-/// Presentation decides
-/// how much screen the player gets, fit decides what happens to the picture
-/// inside it. Neither ever stretches - `fill` crops the overflow instead.
+/// Presentation decides how much screen the player gets, fit decides what
+/// happens to the picture inside it - the same three choices YouTube and
+/// most OTT players offer.
 enum VideoFitMode {
   /// The whole frame is visible; letterboxing where aspect ratios differ.
   fit,
 
   /// The player area is filled, cropping only the excess edges.
   fill,
+
+  /// The player area is filled by scaling each axis independently. Nothing is
+  /// cropped, at the cost of distorting the picture; only ever chosen
+  /// explicitly by the viewer.
+  stretch,
 }
 
 @immutable
@@ -109,6 +114,7 @@ class ZvPlayerState {
     this.hasNextEpisode = false,
     this.error,
     this.isSeeking = false,
+    this.cueText = '',
   });
 
   final PlayerStatus status;
@@ -116,6 +122,10 @@ class ZvPlayerState {
   final Duration position;
   final Duration duration;
   final Duration bufferedPosition;
+
+  /// Caption text currently on screen, when the engine hands cues to Flutter
+  /// to draw (Android). Empty when nothing is showing.
+  final String cueText;
   final double speed;
   final double volume;
   final bool isMuted;
@@ -194,6 +204,7 @@ class ZvPlayerState {
     PlayerErrorInfo? error,
     bool clearError = false,
     bool? isSeeking,
+    String? cueText,
   }) {
     return ZvPlayerState(
       status: status ?? this.status,
@@ -216,6 +227,7 @@ class ZvPlayerState {
       hasNextEpisode: hasNextEpisode ?? this.hasNextEpisode,
       error: clearError ? null : (error ?? this.error),
       isSeeking: isSeeking ?? this.isSeeking,
+      cueText: cueText ?? this.cueText,
     );
   }
 
@@ -242,7 +254,8 @@ class ZvPlayerState {
         other.isLive == isLive &&
         other.hasNextEpisode == hasNextEpisode &&
         other.error == error &&
-        other.isSeeking == isSeeking;
+        other.isSeeking == isSeeking &&
+        other.cueText == cueText;
   }
 
   @override
@@ -269,5 +282,6 @@ class ZvPlayerState {
         hasNextEpisode,
         error,
         isSeeking,
+        cueText,
       ]);
 }

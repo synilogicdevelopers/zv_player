@@ -135,6 +135,12 @@ class NativeMediaEngine implements PlaybackEngine {
     return _controller.enterPictureInPicture();
   }
 
+  /// Not part of [PlaybackEngine]: only a native engine can be auto-PiP'd.
+  Future<void> setAutoPictureInPicture(bool enabled) async {
+    if (_disposed || !_capabilities.supportsPictureInPicture) return;
+    await _controller.setAutoPictureInPicture(enabled);
+  }
+
   @override
   Future<void> setVideoFit(VideoFitMode fit) async {
     if (_disposed || !_capabilities.canChangeVideoFit) return;

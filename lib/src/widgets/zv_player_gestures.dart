@@ -18,7 +18,13 @@ class ZvPlayerGestureLayer extends StatefulWidget {
     required this.seekStep,
     this.enabled = true,
     this.onVerticalDragUpdate,
+    this.onPinch,
   });
+
+  /// Two-finger pinch, YouTube-style: `true` when the fingers spread (zoom
+  /// the picture to fill), `false` when they close (back to the original).
+  /// No pinch handling at all when null.
+  final ValueChanged<bool>? onPinch;
 
   final VoidCallback onTap;
   final void Function(SeekSide side) onSeek;
@@ -39,6 +45,39 @@ class _ZvPlayerGestureLayerState extends State<ZvPlayerGestureLayer>
     with SingleTickerProviderStateMixin {
   SeekSide? _indicatorSide;
   int _accumulatedSeconds = 0;
+
+  /// The furthest a two-finger gesture has spread or closed, so one pinch is
+  /// one decision however much the fingers wander before lifting.
+  double _pinchScale = 1;
+  bool _pinching = false;
+
+  /// How far fingers must spread or close before it counts, so a resting
+  /// second finger is not a zoom.
+  static const double _pinchThreshold = 0.12;
+
+  void _onScaleStart(ScaleStartDetails details) {
+    _pinching = details.pointerCount >= 2;
+    _pinchScale = 1;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount < 2) return;
+    _pinching = true;
+    final double scale = details.scale;
+    if ((scale - 1).abs() > (_pinchScale - 1).abs()) _pinchScale = scale;
+  }
+
+  void _onScaleEnd(ScaleEndDetails details) {
+    if (!_pinching) return;
+    _pinching = false;
+    final double scale = _pinchScale;
+    _pinchScale = 1;
+    if (scale > 1 + _pinchThreshold) {
+      widget.onPinch?.call(true);
+    } else if (scale < 1 - _pinchThreshold) {
+      widget.onPinch?.call(false);
+    }
+  }
 
   /// Created eagerly on purpose. As a lazy `late final` it would be built by
   /// the first read - which, if the viewer never double-tapped, is the read
@@ -83,11 +122,21 @@ class _ZvPlayerGestureLayerState extends State<ZvPlayerGestureLayer>
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final Widget halves = Row(
       children: <Widget>[
         Expanded(child: _half(SeekSide.backward)),
         Expanded(child: _half(SeekSide.forward)),
       ],
+    );
+    if (widget.onPinch == null) return halves;
+    // Over both halves, so a pinch whose fingers land on either side of the
+    // middle is still one gesture.
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onScaleStart: _onScaleStart,
+      onScaleUpdate: _onScaleUpdate,
+      onScaleEnd: _onScaleEnd,
+      child: halves,
     );
   }
 

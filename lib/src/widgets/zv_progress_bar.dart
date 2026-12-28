@@ -1,6 +1,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+import '../models/storyboard.dart';
 import '../ui/zv_player_theme.dart';
 
 /// The transport scrubber: played, buffered and remaining across the **whole**
@@ -26,7 +27,13 @@ class ZvProgressBar extends StatefulWidget {
     required this.onSeekCommit,
     this.enabled = true,
     this.showBuffered = true,
+    this.storyboard,
   });
+
+  /// Sprite-sheet frames shown above the thumb while scrubbing. Null (or an
+  /// invalid descriptor, or a sheet that fails to load) keeps the
+  /// timestamp-only preview.
+  final StoryboardMetadata? storyboard;
 
   final Duration position;
   final Duration duration;
@@ -72,6 +79,27 @@ class _ZvProgressBarState extends State<ZvProgressBar> {
   Duration _durationAt(double fraction) =>
       Duration(milliseconds: (_totalMs * fraction.clamp(0.0, 1.0)).round());
 
+  /// Frame width on screen; height follows the tile's aspect.
+  static const double _frameWidth = 160;
+
+  StoryboardMetadata? get _validStoryboard {
+    final StoryboardMetadata? board = widget.storyboard;
+    return (board != null && board.isValid) ? board : null;
+  }
+
+  /// Warms the sheet under the thumb and the next one, so the first frames
+  /// appear as soon as the drag starts instead of after a fetch.
+  void _precacheAround(Duration position) {
+    final StoryboardMetadata? board = _validStoryboard;
+    if (board == null) return;
+    final Duration step = board.interval * board.tilesPerSheet;
+    for (final Duration at in <Duration>[position, position + step]) {
+      final StoryboardFrame? frame = board.frameAt(at);
+      if (frame == null) continue;
+      precacheImage(NetworkImage(frame.url), context, onError: (_, __) {});
+    }
+  }
+
   void _startDrag() {
     if (_totalMs <= 0) return;
     // Read the played fraction *before* flipping the flag: once _dragging is
@@ -81,6 +109,7 @@ class _ZvProgressBarState extends State<ZvProgressBar> {
       _dragging = true;
       _dragFraction = startFraction;
     });
+    _precacheAround(_durationAt(startFraction));
   }
 
   void _updateDrag(double deltaPixels, double width) {
@@ -173,40 +202,11 @@ class _ZvProgressBarState extends State<ZvProgressBar> {
                           ),
                         ),
                       ),
-                    // Seek preview: the target time rides above the thumb
-                    // while dragging, kept inside the bar, and never takes
-                    // touches. Timestamp only - no frame is fetched.
-                    if (_dragging && _totalMs > 0)
-                      Positioned(
-                        key: const ValueKey<String>('zv-seek-preview'),
-                        left: (width * _fraction - _previewWidth / 2).clamp(
-                            0.0, (width - _previewWidth).clamp(0.0, width)),
-                        bottom: 22,
-                        child: IgnorePointer(
-                          child: Container(
-                            width: _previewWidth,
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: const Color(0xE6000000),
-                              borderRadius: BorderRadius.circular(6),
-                              border:
-                                  Border.all(color: const Color(0x33FFFFFF)),
-                            ),
-                            child: Text(
-                              formatPlayerDuration(_durationAt(_dragFraction)),
-                              style: TextStyle(
-                                color: theme.onSurface,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: const <FontFeature>[
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                    // Seek preview: the target time (and, when the content
+                    // carries a storyboard, the frame there) rides above the
+                    // thumb while dragging, kept inside the bar, and never
+                    // takes touches.
+                    if (_dragging && _totalMs > 0) _seekPreview(width, theme),
                   ],
                 ),
               ),
@@ -214,6 +214,92 @@ class _ZvProgressBarState extends State<ZvProgressBar> {
           ),
         );
       },
+    );
+  }
+
+  Widget _timeChip(ZvPlayerTheme theme, {Key? key}) {
+    return Container(
+      key: key,
+      width: _previewWidth,
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: const Color(0xE6000000),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: const Color(0x33FFFFFF)),
+      ),
+      child: Text(
+        formatPlayerDuration(_durationAt(_dragFraction)),
+        style: TextStyle(
+          color: theme.onSurface,
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+
+  Widget _seekPreview(double width, ZvPlayerTheme theme) {
+    const Key timeKey = ValueKey<String>('zv-seek-preview');
+    final StoryboardMetadata? board = _validStoryboard;
+    final StoryboardFrame? frame = board?.frameAt(_durationAt(_dragFraction));
+
+    if (board == null || frame == null) {
+      // Timestamp only: exactly the original preview.
+      return Positioned(
+        key: timeKey,
+        left: (width * _fraction - _previewWidth / 2)
+            .clamp(0.0, (width - _previewWidth).clamp(0.0, width)),
+        bottom: 22,
+        child: IgnorePointer(child: _timeChip(theme)),
+      );
+    }
+
+    const double fw = _frameWidth;
+    final double scale = fw / board.thumbnailWidth;
+    return Positioned(
+      left: (width * _fraction - fw / 2)
+          .clamp(0.0, (width - fw).clamp(0.0, width)),
+      bottom: 22,
+      child: IgnorePointer(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              key: const ValueKey<String>('zv-seek-frame'),
+              width: fw,
+              height: board.thumbnailHeight * scale,
+              decoration: BoxDecoration(
+                color: const Color(0xFF000000),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: const Color(0x66FFFFFF)),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                clipBehavior: Clip.hardEdge,
+                children: <Widget>[
+                  Positioned(
+                    left: -frame.source.left * scale,
+                    top: -frame.source.top * scale,
+                    width: board.columns * board.thumbnailWidth * scale,
+                    height: board.rows * board.thumbnailHeight * scale,
+                    child: Image.network(
+                      frame.url,
+                      fit: BoxFit.fill,
+                      gaplessPlayback: true,
+                      filterQuality: FilterQuality.medium,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 6),
+            _timeChip(theme, key: timeKey),
+          ],
+        ),
+      ),
     );
   }
 }

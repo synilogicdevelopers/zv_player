@@ -1,8 +1,14 @@
 package com.synilogic.zv_player
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -11,6 +17,7 @@ import android.os.Looper
 import android.util.Rational
 import android.view.WindowManager
 import androidx.annotation.OptIn
+import androidx.annotation.RequiresApi
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -106,13 +113,7 @@ class ZvPlayerInstance(
     }
 
     private fun buildPlayer(): ExoPlayer {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
-            .setReadTimeoutMs(READ_TIMEOUT_MS)
-
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        this.httpDataSourceFactory = httpFactory
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
 
         return ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -133,7 +134,15 @@ class ZvPlayerInstance(
             }
     }
 
-    private var httpDataSourceFactory: DefaultHttpDataSource.Factory? = null
+    // Created eagerly, not inside the lazy player: open() applies a source's
+    // headers before the player is first touched, and a factory that did not
+    // exist yet silently dropped them (an AES-128 key request then went out
+    // without the user's token and failed with 401).
+    private val httpDataSourceFactory: DefaultHttpDataSource.Factory =
+        DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
+            .setReadTimeoutMs(READ_TIMEOUT_MS)
 
     // --- View attachment -----------------------------------------------------
 
@@ -144,9 +153,19 @@ class ZvPlayerInstance(
             // mode is re-applied here so a new view inherits it.
             resizeMode = this@ZvPlayerInstance.resizeMode
             setShutterBackgroundColor(Color.BLACK)
+            // Captions are drawn by Flutter (movable, above the controls);
+            // cues arrive through onCues below.
+            subtitleView?.visibility = android.view.View.GONE
         }
         view.player = player
         attachedView = view
+        // Keep the PiP source rect current as the view moves (mini card,
+        // fullscreen), so an auto-entered PiP morphs from the right place.
+        view.addOnLayoutChangeListener { v, l, t, r, b, ol, ot, or, ob ->
+            if (attachedView === v && (l != ol || t != ot || r != or || b != ob)) {
+                refreshPictureInPictureActions()
+            }
+        }
         return view
     }
 
@@ -232,14 +251,19 @@ class ZvPlayerInstance(
 
             "enterPictureInPicture" -> result.success(enterPictureInPicture())
 
+            "setAutoPictureInPicture" -> {
+                setAutoPictureInPicture(call.argument<Boolean>("enabled") ?: false)
+                result.success(null)
+            }
+
             "setVideoFit" -> {
-                // RESIZE_MODE_ZOOM crops the overflow while preserving the
-                // aspect ratio; FIT letterboxes. Neither stretches the picture.
-                val fill = call.argument<String>("fit") == "fill"
-                resizeMode = if (fill) {
-                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                } else {
-                    AspectRatioFrameLayout.RESIZE_MODE_FIT
+                // ZOOM crops the overflow while preserving the aspect ratio;
+                // FIT letterboxes; FILL stretches, and is only ever used when
+                // the viewer picks "Stretch" themselves.
+                resizeMode = when (call.argument<String>("fit")) {
+                    "fill" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    "stretch" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                 }
                 attachedView?.resizeMode = resizeMode
                 result.success(null)
@@ -275,10 +299,10 @@ class ZvPlayerInstance(
             return
         }
 
+        // Always applied: an empty map clears the previous source's headers, so
+        // one title's credentials never ride along with the next title.
         val headers = (call.argument<Map<String, String>>("headers") ?: emptyMap())
-        if (headers.isNotEmpty()) {
-            httpDataSourceFactory?.setDefaultRequestProperties(headers)
-        }
+        httpDataSourceFactory.setDefaultRequestProperties(headers)
 
         val type = call.argument<String>("type").orEmpty()
         val builder = MediaItem.Builder().setUri(Uri.parse(uri))
@@ -371,6 +395,172 @@ class ZvPlayerInstance(
         player.trackSelectionParameters = parameters.build()
     }
 
+    // --- Picture-in-picture controls -----------------------------------------
+    //
+    // The system draws PiP buttons from RemoteActions; each fires a broadcast
+    // back to this player. The action string carries the player id so two
+    // players never drive each other.
+
+    private val pipControlAction = "${context.packageName}.zv_player.PIP_CONTROL.$playerId"
+    private var pipReceiverRegistered = false
+    private var inPictureInPicture = false
+
+    /**
+     * Leaving the app (Home, gesture, app switch) while this player plays
+     * slides it into PiP, the way YouTube does - instead of needing the PiP
+     * button. Android 12+ does it natively via setAutoEnterEnabled; older
+     * versions go through [onUserLeaveHint].
+     */
+    private var autoPip = false
+
+    /** Whether this instance last told the Activity to auto-enter. */
+    private var autoEnterApplied = false
+
+    fun wantsAutoPictureInPicture(): Boolean = autoPip && player.isPlaying && !inPictureInPicture
+
+    private fun setAutoPictureInPicture(enabled: Boolean) {
+        autoPip = enabled
+        refreshPictureInPictureActions()
+    }
+
+    /** Pre-Android 12 fallback, called by the plugin when the user leaves. */
+    fun onUserLeaveHint() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
+        if (wantsAutoPictureInPicture()) enterPictureInPicture()
+    }
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(receiverContext: Context?, intent: Intent?) {
+            if (intent?.action != pipControlAction) return
+            when (intent.getIntExtra(EXTRA_PIP_CONTROL, -1)) {
+                PIP_PLAY_PAUSE -> if (player.isPlaying) player.pause() else player.play()
+                PIP_REWIND -> player.seekTo((player.currentPosition - PIP_SEEK_MS).coerceAtLeast(0L))
+                PIP_FORWARD -> {
+                    val target = player.currentPosition + PIP_SEEK_MS
+                    val duration = player.duration
+                    player.seekTo(if (duration != C.TIME_UNSET) target.coerceAtMost(duration) else target)
+                }
+            }
+            emitPosition()
+        }
+    }
+
+    private fun registerPipReceiver() {
+        if (pipReceiverRegistered) return
+        val filter = IntentFilter(pipControlAction)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(pipReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(pipReceiver, filter)
+        }
+        pipReceiverRegistered = true
+    }
+
+    private fun unregisterPipReceiver() {
+        if (!pipReceiverRegistered) return
+        try {
+            context.unregisterReceiver(pipReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Already gone; nothing to undo.
+        }
+        pipReceiverRegistered = false
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun pipAction(control: Int, iconRes: Int, title: String): RemoteAction {
+        val intent = Intent(pipControlAction)
+            .setPackage(context.packageName)
+            .putExtra(EXTRA_PIP_CONTROL, control)
+        val pending = PendingIntent.getBroadcast(
+            context,
+            playerId * 10 + control,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return RemoteAction(Icon.createWithResource(context, iconRes), title, title, pending)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun pictureInPictureParams(): PictureInPictureParams {
+        val size = player.videoSize
+        val width = if (size.width > 0) size.width else 16
+        val height = if (size.height > 0) size.height else 9
+        val playing = player.isPlaying
+        val actions = listOf(
+            pipAction(PIP_REWIND, android.R.drawable.ic_media_rew, "Back 10 seconds"),
+            pipAction(
+                PIP_PLAY_PAUSE,
+                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (playing) "Pause" else "Play"
+            ),
+            pipAction(PIP_FORWARD, android.R.drawable.ic_media_ff, "Forward 10 seconds")
+        )
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(clampedPipAspect(width, height))
+            .setActions(actions)
+        // Morph from where the video is on screen instead of shrinking the
+        // whole window: this is what makes the enter/exit animation smooth.
+        videoBoundsOnScreen()?.let { builder.setSourceRectHint(it) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Video: no cross-fade resize, the frame is simply scaled.
+            builder.setSeamlessResizeEnabled(false)
+            val auto = autoPip && playing
+            builder.setAutoEnterEnabled(auto)
+            autoEnterApplied = auto
+        }
+        return builder.build()
+    }
+
+    /** The visible video area in window coordinates, or null if unknown. */
+    private fun videoBoundsOnScreen(): android.graphics.Rect? {
+        val view = attachedView ?: return null
+        if (!view.isAttachedToWindow) return null
+        val rect = android.graphics.Rect()
+        if (!view.getGlobalVisibleRect(rect) || rect.width() < 16 || rect.height() < 16) return null
+        val size = player.videoSize
+        if (size.width <= 0 || size.height <= 0) return rect
+        // Fit the picture inside the view (it letterboxes), so the hint has
+        // the PiP window's shape - Android ignores a hint of another shape.
+        val aspect = clampedPipAspect(size.width, size.height).toFloat()
+        val w = rect.width(); val h = rect.height()
+        return if (w.toFloat() / h > aspect) {
+            val fw = (h * aspect).toInt(); val l = rect.left + (w - fw) / 2
+            android.graphics.Rect(l, rect.top, l + fw, rect.bottom)
+        } else {
+            val fh = (w / aspect).toInt(); val t = rect.top + (h - fh) / 2
+            android.graphics.Rect(rect.left, t, rect.right, t + fh)
+        }
+    }
+
+    /**
+     * Android rejects PiP outside 0.418..2.39 (1:2.39 to 2.39:1) with an
+     * IllegalArgumentException - so scope films such as Tears of Steel
+     * (2.4:1) could not enter PiP at all. Clamp; the video letterboxes.
+     */
+    private fun clampedPipAspect(width: Int, height: Int): Rational {
+        val ratio = width.toDouble() / height.toDouble()
+        return when {
+            ratio > 2.39 -> Rational(239, 100)
+            ratio < 1 / 2.39 -> Rational(100, 239)
+            else -> Rational(width, height)
+        }
+    }
+
+    /** Keeps the PiP play/pause button in step with the player. */
+    private fun refreshPictureInPictureActions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        // Outside PiP the params only matter for auto-enter: set them while it
+        // is wanted, and once more to switch it off again.
+        if (!inPictureInPicture && !autoPip && !autoEnterApplied) return
+        val currentActivity = activity ?: activityProvider() ?: return
+        try {
+            currentActivity.setPictureInPictureParams(pictureInPictureParams())
+        } catch (_: Exception) {
+            // The window may already be closing; the next change will retry.
+        }
+    }
+
     private fun enterPictureInPicture(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         val currentActivity = activity ?: activityProvider() ?: return false
@@ -381,14 +571,14 @@ class ZvPlayerInstance(
             return false
         }
         return try {
-            val size = player.videoSize
-            val width = if (size.width > 0) size.width else 16
-            val height = if (size.height > 0) size.height else 9
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(width, height))
-                .build()
-            val entered = currentActivity.enterPictureInPictureMode(params)
-            if (entered) onPictureInPictureEntered()
+            registerPipReceiver()
+            val entered = currentActivity.enterPictureInPictureMode(pictureInPictureParams())
+            if (entered) {
+                inPictureInPicture = true
+                onPictureInPictureEntered()
+            } else {
+                unregisterPipReceiver()
+            }
             entered
         } catch (error: Exception) {
             // A device can refuse PiP outright; report that rather than crashing.
@@ -397,6 +587,10 @@ class ZvPlayerInstance(
     }
 
     fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
+        inPictureInPicture = isInPictureInPictureMode
+        // Auto-entered PiP never passes through enterPictureInPicture(), so
+        // the buttons' receiver is registered here as well.
+        if (isInPictureInPictureMode) registerPipReceiver() else unregisterPipReceiver()
         emit(mapOf("event" to "pip", "isInPip" to isInPictureInPictureMode))
     }
 
@@ -436,6 +630,7 @@ class ZvPlayerInstance(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        refreshPictureInPictureActions()
         if (isPlaying) {
             emitStatus("playing")
         } else if (player.playbackState == Player.STATE_READY) {
@@ -534,6 +729,13 @@ class ZvPlayerInstance(
         }
     }
 
+    override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+        val text = cueGroup.cues.mapNotNull { it.text?.toString()?.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+        emit(mapOf("event" to "cues", "text" to text))
+    }
+
     override fun onVideoSizeChanged(videoSize: VideoSize) {
         emit(
             mapOf(
@@ -627,7 +829,13 @@ class ZvPlayerInstance(
     }
 
     fun dispose() {
+        // A closed player must never pull the app into PiP.
+        if (autoPip || autoEnterApplied) {
+            autoPip = false
+            refreshPictureInPictureActions()
+        }
         stopTicker()
+        unregisterPipReceiver()
         setSecureSurface(false)
         detachView()
         player.removeListener(this)
@@ -641,5 +849,10 @@ class ZvPlayerInstance(
         const val POSITION_INTERVAL_MS = 500L
         const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 15_000
+        const val EXTRA_PIP_CONTROL = "zv_pip_control"
+        const val PIP_REWIND = 1
+        const val PIP_PLAY_PAUSE = 2
+        const val PIP_FORWARD = 3
+        const val PIP_SEEK_MS = 10_000L
     }
 }
